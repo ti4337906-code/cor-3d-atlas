@@ -1,0 +1,169 @@
+name: Build Cor 3D Cardiology & Coronary Atlas (Offline Android APK)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-heart-models:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Restore cached Cor 3D models
+        id: cache-models
+        uses: actions/cache@v4
+        with:
+          path: public/models
+          key: cor-3d-v1-${{ hashFiles('scripts/export_heart_spatial.py', 'scripts/convert_tuwien_heart.py', 'scripts/assemble_heart_atlas.py', 'custom_hearts/**') }}
+
+      - name: Install Blender & Git LFS
+        if: steps.cache-models.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y blender python3-numpy unzip git git-lfs curl
+          git lfs install
+
+      - name: Fetch & export all 4 Heart & Coronary 3D datasets
+        if: steps.cache-models.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p assets_source public/models
+
+          # 1. Z-Anatomy / BodyParts3D Spatial Heart (+5.5cm) -> 6 dissectible layers
+          git clone --depth 1 https://github.com/Z-Anatomy/Models-of-human-anatomy.git assets_source/z_anatomy
+          unzip -q assets_source/z_anatomy/Z-Anatomy.zip -d assets_source/z_extracted
+          BLEND_FILE=$(find assets_source/z_extracted -name "*.blend" | head -n 1)
+          cp assets_source/z_anatomy/TA2.csv assets_source/TA2.csv
+          blender -b "$BLEND_FILE" --python-exit-code 1 -P scripts/export_heart_spatial.py -- --ta2 assets_source/TA2.csv --out public/models
+
+          # 2. TU Wien / BodyParts3D Individual Coronary Heart (.obj -> .glb)
+          git clone --depth 1 https://github.com/simonreisinger/Interactive-3D-Human-Heart-Visualization.git assets_source/tuwien_heart
+          (cd assets_source/tuwien_heart && git lfs pull) || true
+          blender -b --python-exit-code 1 -P scripts/convert_tuwien_heart.py -- --src assets_source/tuwien_heart/data --out public/models/tuwien_heart.glb
+
+          # 3. Dundee CAHID Interior Heart HD
+          git clone --depth 1 https://github.com/karansuraj/pvc-heart-tool.git assets_source/heart_hd
+          (cd assets_source/heart_hd && git lfs pull) || true
+
+          # 4. NIH HuBMAP HRA Visible Human Heart
+          git clone --depth 1 https://github.com/hubmapconsortium/ccf-3d-reference-object-library.git assets_source/hubmap_hra
+          (cd assets_source/hubmap_hra && git lfs pull) || true
+
+          # Assemble & validate binary glTF headers
+          python3 scripts/assemble_heart_atlas.py
+          ls -lh public/models
+
+      - name: Verify Coronary & Multi-Heart integrity
+        run: |
+          python3 - << 'PY'
+          import json
+          m = json.load(open("public/models/manifest.json", encoding="utf-8"))
+          print("MODULES:", [(mod["id"], [l["id"] + ":" + str(l.get("sizeMB", 0)) + "MB" for l in mod["layers"]]) for mod in m["modules"]])
+          print("TotalHeartMeshes:", m.get("totalHeartMeshes"), "CoronaryCount:", m.get("coronaryCount"), "TotalMB:", m.get("totalModelsMB"))
+          assert len(m["modules"]) >= 2, "En az 2 kalp modulu olmali!"
+          assert m.get("coronaryCount", 0) >= 4, f"Koroner damar eksik: {m.get('coronaryCount')}"
+          PY
+
+      - name: Upload models artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cor-3d-models
+          path: public/models
+          retention-days: 1
+
+  build-web:
+    needs: prepare-heart-models
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Run 3x Cardiology & Benchmark automated tests
+        run: node tests/verify_all.mjs
+
+      - name: Install dependencies & bundle offline Draco JS decoder
+        run: |
+          npm install
+          mkdir -p public/draco
+          cp -r node_modules/three/examples/jsm/libs/draco/gltf/* public/draco/
+
+      - name: Download heart models
+        uses: actions/download-artifact@v4
+        with:
+          name: cor-3d-models
+          path: public/models
+
+      - name: Build Vite bundle
+        run: npm run build
+
+      - name: Upload dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cor-web-dist
+          path: dist
+          retention-days: 1
+
+  build-apk:
+    needs: build-web
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Download dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: cor-web-dist
+          path: dist
+
+      - name: Build offline Capacitor Android APK
+        run: |
+          npm install
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Prepare APK Release
+        run: |
+          mkdir -p release-apk
+          cp android/app/build/outputs/apk/debug/app-debug.apk release-apk/Cor3D-Atlas.apk
+          ls -lh release-apk/Cor3D-Atlas.apk
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cor3D-Atlas-APK
+          path: release-apk/Cor3D-Atlas.apk
+
+      - name: Publish to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest-apk
+          name: Cor 3D — Kardiyoloji & Koroner Atlası APK
+          files: release-apk/Cor3D-Atlas.apk
+          make_latest: true

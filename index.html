@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>Cor 3D — Kardiyoloji & Koroner Atlası</title>
+  <link rel="stylesheet" href="/src/styles.css" />
+</head>
+<body>
+  <div id="viewport"></div>
+
+  <!-- Tek, net, mesh-merkezli 3D pin -->
+  <div id="singlePin" class="single-pin hidden">
+    <span class="pin-dot"></span>
+    <span id="singlePinText"></span>
+  </div>
+
+  <!-- Sade ust kontrol (ekranin %90'i saf 3D kalp) -->
+  <header class="minimal-top">
+    <button id="btnMenu" class="fab-pill">☰ Cor 3D</button>
+    <button id="btnSearch" class="fab-pill">Ara</button>
+  </header>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <!-- Secili Koroner / Kalp Yapisi Klinik Karti -->
+  <div id="selectionCard" class="selection-card hidden">
+    <div class="sel-head">
+      <div class="sel-titles">
+        <strong id="selLatin">-</strong>
+        <small id="selTr">-</small>
+      </div>
+      <button id="btnClearSel" class="close-x">✕</button>
+    </div>
+    <div id="selClinMeta" class="clin-meta hidden"></div>
+    <p id="selNote" class="sel-note hidden"></p>
+    <div class="sel-actions">
+      <button id="btnActFocus" class="act-btn">Odaklan</button>
+      <button id="btnActIsolate" class="act-btn">İzole</button>
+      <button id="btnActFade" class="act-btn">Fade</button>
+      <button id="btnActHide" class="act-btn">Gizle</button>
+    </div>
+  </div>
+
+  <!-- 4 Sekmeli Sade Alt Pencere -->
+  <section id="sheet" class="sheet hidden">
+    <div class="sheet-header">
+      <div class="sheet-tabs">
+        <button data-tab="layers" class="stab active">Katmanlar</button>
+        <button data-tab="view" class="stab">Görünüm</button>
+        <button data-tab="search" class="stab">Ara</button>
+        <button data-tab="benchmark" class="stab">Test</button>
+      </div>
+      <button id="btnCloseSheet" class="close-x">✕</button>
+    </div>
+    <div id="sheetBody" class="sheet-body"></div>
+  </section>
+
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

@@ -1,0 +1,11 @@
+node_modules/
+dist/
+android/
+assets_source/
+public/models/
+public/draco/
+release-apk/
+*.apk
+.DS_Store
+__pycache__/
+*.pyc

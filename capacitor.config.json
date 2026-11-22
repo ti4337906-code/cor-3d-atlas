@@ -1,0 +1,10 @@
+{
+  "appId": "com.anatomi.cor3d",
+  "appName": "Cor 3D Atlas",
+  "webDir": "dist",
+  "bundledWebRuntime": false,
+  "android": {
+    "allowMixedContent": true,
+    "backgroundColor": "#12151a"
+  }
+}
