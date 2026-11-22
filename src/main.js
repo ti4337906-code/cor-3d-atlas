@@ -6,8 +6,10 @@ import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment
 import { findCardiologyInfo, MI_SCENARIOS, GUIDED_TOURS, QUIZ_QUESTIONS } from './cardiology-db.js';
 import { getCardiacBumpTexture, getCardiacPBRProfile } from './pbr-textures.js';
 import { createConductionOverlay, createBloodFlowOverlay } from './physiology-3d.js';
+import { createLiveECGMonitor, createHeartSoundEngine, AUSCULTATION_PROFILES } from './ecg-auscultation.js';
 import { runCorBenchmarkSuite } from './benchmark.js';
 import {
+  SUBTYPE_CATEGORIES,
   COR_PRESETS,
   MEDICAL_CUT_PRESETS,
   createCorState,
@@ -17,6 +19,8 @@ import {
   computeCardiacVisual,
   toggleIsolate,
   getActiveSurfacePins,
+  getAnatomicalInventory,
+  findEntityByBranchName,
   checkQuizAnswer,
   searchCardiacAtlas,
   computeSafeFocusPose,
@@ -30,10 +34,22 @@ const selectionCard = document.getElementById('selectionCard');
 const sheet = document.getElementById('sheet');
 const sheetBody = document.getElementById('sheetBody');
 const activeBanner = document.getElementById('activeBanner');
+const ecgDock = document.getElementById('ecgDock');
+const ecgCanvas = document.getElementById('ecgCanvas');
+const btnSoundQuick = document.getElementById('btnSoundQuick');
 
+// Zero-GC DOM Pin Pool (prevents 30x/sec innerHTML thrashing & boosts mobile Min FPS!)
 const pinsLayer = document.createElement('div');
 pinsLayer.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:14;overflow:hidden;';
 document.body.appendChild(pinsLayer);
+const PIN_POOL_SIZE = 14;
+const pinPool = [];
+for (let i = 0; i < PIN_POOL_SIZE; i++) {
+  const el = document.createElement('div');
+  el.className = 'cor-pin hidden';
+  pinsLayer.appendChild(el);
+  pinPool.push(el);
+}
 
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(40, viewport.clientWidth / viewport.clientHeight, 0.005, 100);
@@ -84,11 +100,13 @@ scene.add(heartAssembly);
 const modelRoot = new THREE.Group();
 heartAssembly.add(modelRoot);
 
-// 3D Conduction System & Hemodynamic Blood Flow Overlays
+// 3D Physiology + Live ECG & Auscultation Engines
 const conductionOverlay = createConductionOverlay();
 const bloodFlowOverlay = createBloodFlowOverlay();
 heartAssembly.add(conductionOverlay.group);
 heartAssembly.add(bloodFlowOverlay.group);
+const ecgMonitor = createLiveECGMonitor(ecgCanvas);
+const soundEngine = createHeartSoundEngine();
 
 const state = createCorState();
 let manifest = null;
@@ -96,9 +114,23 @@ let activeTab = null;
 const meshToEntity = new Map();
 let heartBounds = { minY: -0.4, maxY: 0.4, center: new THREE.Vector3(), height: 0.85 };
 
+// Smooth Cubic-Eased Camera Flight (cancels automatically if user touches viewport)
+let camFlight = null;
+function flyCameraTo(posArr, tgtArr, durationMs = 520) {
+  camFlight = {
+    startPos: camera.position.clone(),
+    endPos: new THREE.Vector3(...posArr),
+    startTgt: controls.target.clone(),
+    endTgt: new THREE.Vector3(...tgtArr),
+    startTime: performance.now(),
+    duration: durationMs
+  };
+}
+controls.addEventListener('start', () => { camFlight = null; });
+
 // Guided Tour & Quiz runtime state
 let activeTourIdx = -1;
-let activeQuiz = null; // { idx, score, total }
+let activeQuiz = null;
 
 function toast(msg) {
   const el = document.getElementById('toast');
@@ -108,11 +140,16 @@ function toast(msg) {
   toast._t = setTimeout(() => el.classList.add('hidden'), 2200);
 }
 
-function closeSheet() { activeTab = null; sheet.classList.add('hidden'); }
+function closeSheet() {
+  activeTab = null;
+  sheet.classList.add('hidden');
+  updateEcgDockVisibility();
+}
 function openSheet(tab) {
   activeTab = tab;
   sheet.classList.remove('hidden');
   selectionCard.classList.add('hidden');
+  updateEcgDockVisibility();
   document.querySelectorAll('.stab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
   if (tab === 'layers') renderLayersTab();
   else if (tab === 'view') renderViewTab();
@@ -121,15 +158,29 @@ function openSheet(tab) {
   else if (tab === 'benchmark') renderBenchmarkTab();
 }
 
+function updateEcgDockVisibility() {
+  const show = state.ecgVisible && !activeTab && selectionCard.classList.contains('hidden');
+  ecgDock.classList.toggle('hidden', !show);
+}
+
 document.getElementById('btnMenu').addEventListener('click', () => activeTab ? closeSheet() : openSheet('layers'));
 document.getElementById('btnSearch').addEventListener('click', () => openSheet('search'));
 document.getElementById('btnCloseSheet').addEventListener('click', closeSheet);
 document.querySelectorAll('.stab').forEach(b => b.addEventListener('click', () => openSheet(b.dataset.tab)));
 
+btnSoundQuick.addEventListener('click', () => {
+  const next = !soundEngine.isEnabled();
+  soundEngine.setEnabled(next);
+  if (next) state.heartbeatEnabled = true;
+  btnSoundQuick.textContent = next ? '🔊' : '🔇';
+  toast(next ? `Kalp sesi açık (${AUSCULTATION_PROFILES[soundEngine.getProfile()].label})` : 'Kalp sesi kapalı');
+});
+
 function closeBanner() {
   activeTourIdx = -1;
   activeQuiz = null;
   state.activeOcclusionKeywords = null;
+  state.activeOcclusionId = null;
   activeBanner.classList.add('hidden');
   refreshAllVisuals();
 }
@@ -206,7 +257,6 @@ function loadLayerGLB(layer) {
           const profile = getCardiacPBRProfile(ent.subtype);
           const hasNorm = !!(srcMat && srcMat.normalMap);
 
-          // Realistic wet epicardium / arterial sheen via MeshPhysicalMaterial
           const mat = new THREE.MeshPhysicalMaterial({
             color: natColor.clone(),
             map: (srcMat && srcMat.map) || null,
@@ -246,6 +296,17 @@ function loadLayerGLB(layer) {
   });
 }
 
+function cacheAllEntityCenters() {
+  modelRoot.updateMatrixWorld(true);
+  const tmpBox = new THREE.Box3();
+  for (const ent of state.entities.values()) {
+    tmpBox.makeEmpty();
+    for (const m of ent.meshes) tmpBox.expandByObject(m);
+    ent.cachedCenter = tmpBox.isEmpty() ? null : tmpBox.getCenter(new THREE.Vector3());
+    ent.cachedDiag = tmpBox.isEmpty() ? 0.2 : tmpBox.getSize(new THREE.Vector3()).length();
+  }
+}
+
 function normalizeAndFitHeart() {
   const box = new THREE.Box3().setFromObject(modelRoot);
   if (box.isEmpty()) return;
@@ -260,6 +321,7 @@ function normalizeAndFitHeart() {
   const fsz = fbox.getSize(new THREE.Vector3());
   const fc = fbox.getCenter(new THREE.Vector3());
   heartBounds = { minY: fbox.min.y, maxY: fbox.max.y, center: fc, height: fsz.y || 0.85 };
+  cacheAllEntityCenters();
 
   controls.target.copy(fc);
   camera.position.set(fc.x, fc.y + 0.05, fc.z + Math.max(fsz.x, fsz.y, fsz.z) * 1.55);
@@ -320,16 +382,21 @@ function getEntityBox(ent) {
   return box;
 }
 
-function focusEntity(ent) {
-  const box = getEntityBox(ent);
-  if (box.isEmpty()) return;
-  const pose = computeSafeFocusPose(camera.position, controls.target, box.getCenter(new THREE.Vector3()), box.getSize(new THREE.Vector3()).length());
-  controls.target.set(pose.target.x, pose.target.y, pose.target.z);
-  camera.position.set(pose.position.x, pose.position.y, pose.position.z);
-  controls.update();
+function focusEntity(ent, instant = false) {
+  const center = ent.cachedCenter || getEntityBox(ent).getCenter(new THREE.Vector3());
+  const diag = ent.cachedDiag || 0.25;
+  const pose = computeSafeFocusPose(camera.position, controls.target, center, diag);
+  if (instant) {
+    camFlight = null;
+    controls.target.set(pose.target.x, pose.target.y, pose.target.z);
+    camera.position.set(pose.position.x, pose.position.y, pose.position.z);
+    controls.update();
+  } else {
+    flyCameraTo([pose.position.x, pose.position.y, pose.position.z], [pose.target.x, pose.target.y, pose.target.z], 480);
+  }
 }
 
-// Raycast Picking (handles both Study Selection and Live 3D Quiz!)
+// Raycast Picking (Study + 3D Quiz)
 const raycaster = new THREE.Raycaster();
 const ndc = new THREE.Vector2();
 let downXY = { x: 0, y: 0 };
@@ -353,14 +420,11 @@ renderer.domElement.addEventListener('pointerup', e => {
   const ent = meshToEntity.get(hits[0].object);
   if (!ent) return;
 
-  if (activeQuiz) {
-    handleQuizTap(ent);
-  } else {
-    selectEntity(ent, false);
-  }
+  if (activeQuiz) handleQuizTap(ent);
+  else selectEntity(ent, false);
 });
 
-function selectEntity(ent, focus = true) {
+function selectEntity(ent, focus = true, instant = false) {
   state.selectedId = ent.id;
   const info = findCardiologyInfo(ent.latin, ent.name);
   document.getElementById('selLatin').textContent = ent.latin;
@@ -381,13 +445,30 @@ function selectEntity(ent, focus = true) {
 
   const detEl = document.getElementById('selDetails');
   if (info && (info.origin || info.course || info.branches)) {
-    const brHtml = (info.branches || []).map(b => `<span class="branch-chip">${b}</span>`).join('');
     detEl.innerHTML = `
       ${info.origin ? `<div><strong>Köken:</strong> ${info.origin}</div>` : ''}
       ${info.course ? `<div><strong>Seyir:</strong> ${info.course}</div>` : ''}
       ${info.vein && info.vein !== '—' ? `<div><strong>Eşlik Eden Ven:</strong> ${info.vein}</div>` : ''}
-      ${brHtml ? `<div><strong>Dallar / Yapılar:</strong><br/>${brHtml}</div>` : ''}
+      ${info.branches?.length ? '<div id="branchRow"><strong>Dallar (Dokun → Odaklan):</strong><br/></div>' : ''}
     `;
+    const brRow = detEl.querySelector('#branchRow');
+    if (brRow && info.branches) {
+      info.branches.forEach(brName => {
+        const btn = document.createElement('button');
+        btn.className = 'branch-chip';
+        btn.textContent = brName;
+        btn.onclick = () => {
+          const targetEnt = findEntityByBranchName(state, brName);
+          if (targetEnt) {
+            selectEntity(targetEnt, true);
+            toast(`${targetEnt.latin} odaklandı`);
+          } else {
+            toast(`${brName} bu modülde ayrı mesh değil`);
+          }
+        };
+        brRow.appendChild(btn);
+      });
+    }
     detEl.classList.remove('hidden');
   } else {
     detEl.classList.add('hidden');
@@ -404,8 +485,9 @@ function selectEntity(ent, focus = true) {
   document.getElementById('btnActFade').classList.toggle('active', ent.faded);
   document.getElementById('btnActIsolate').classList.toggle('active', state.isolateMode);
   selectionCard.classList.remove('hidden');
+  updateEcgDockVisibility();
   refreshAllVisuals();
-  if (focus) focusEntity(ent);
+  if (focus) focusEntity(ent, instant);
 }
 
 function clearSelection() {
@@ -413,83 +495,81 @@ function clearSelection() {
   state.isolateMode = false;
   selectionCard.classList.add('hidden');
   singlePin.classList.add('hidden');
+  updateEcgDockVisibility();
   refreshAllVisuals();
 }
 
+// Zero-GC Pooled Pin Projection using cached entity centers
+const _projVec = new THREE.Vector3();
 function updatePins() {
   const w = viewport.clientWidth;
   const h = viewport.clientHeight;
 
   const selEnt = state.entities.get(state.selectedId);
-  if (selEnt) {
-    const box = getEntityBox(selEnt);
-    if (!box.isEmpty()) {
-      const p = box.getCenter(new THREE.Vector3()).project(camera);
-      if (p.z <= 1) {
-        singlePin.style.left = `${(p.x * 0.5 + 0.5) * w}px`;
-        singlePin.style.top = `${(-p.y * 0.5 + 0.5) * h}px`;
-        singlePinText.textContent = selEnt.latin;
-        singlePin.classList.remove('hidden');
-      } else {
-        singlePin.classList.add('hidden');
-      }
+  if (selEnt && selEnt.cachedCenter) {
+    _projVec.copy(selEnt.cachedCenter).multiply(heartAssembly.scale).project(camera);
+    if (_projVec.z <= 1) {
+      singlePin.style.left = `${(_projVec.x * 0.5 + 0.5) * w}px`;
+      singlePin.style.top = `${(-_projVec.y * 0.5 + 0.5) * h}px`;
+      singlePinText.textContent = selEnt.latin;
+      singlePin.classList.remove('hidden');
+    } else {
+      singlePin.classList.add('hidden');
     }
   } else {
     singlePin.classList.add('hidden');
   }
 
-  pinsLayer.innerHTML = '';
-  if (activeQuiz) return; // Never spoil quiz answers with floating labels!
-
-  // Group coronary pins (non-overlapping collision check) OR isolated surface pins
+  let used = 0;
   const placed = [];
   const canPlace = (x, y) => {
-    if (x < 40 || x > w - 40 || y < 65 || y > h - 90) return false;
-    return !placed.some(([px, py]) => Math.abs(px - x) < 95 && Math.abs(py - y) < 24);
+    if (x < 42 || x > w - 42 || y < 65 || y > h - 92) return false;
+    for (let i = 0; i < placed.length; i++) {
+      if (Math.abs(placed[i][0] - x) < 96 && Math.abs(placed[i][1] - y) < 24) return false;
+    }
+    return true;
   };
 
-  if (state.isolateMode) {
-    const spins = getActiveSurfacePins(state);
-    modelRoot.updateMatrixWorld(true);
-    spins.forEach(pin => {
-      const wp = new THREE.Vector3(...pin.pos).applyMatrix4(modelRoot.matrixWorld);
-      const pr = wp.project(camera);
-      if (pr.z > 1) return;
-      const x = (pr.x * 0.5 + 0.5) * w;
-      const y = (-pr.y * 0.5 + 0.5) * h;
-      if (!canPlace(x, y)) return;
-      placed.push([x, y]);
-      const tag = document.createElement('div');
-      tag.className = 'cor-pin';
-      tag.style.left = `${x}px`;
-      tag.style.top = `${y}px`;
-      tag.textContent = pin.latin;
-      pinsLayer.appendChild(tag);
-    });
-    return;
+  if (!activeQuiz) {
+    if (state.isolateMode) {
+      const spins = getActiveSurfacePins(state);
+      modelRoot.updateMatrixWorld(true);
+      for (let i = 0; i < spins.length && used < PIN_POOL_SIZE; i++) {
+        _projVec.set(spins[i].pos[0], spins[i].pos[1], spins[i].pos[2]).applyMatrix4(modelRoot.matrixWorld).project(camera);
+        if (_projVec.z > 1) continue;
+        const x = (_projVec.x * 0.5 + 0.5) * w;
+        const y = (-_projVec.y * 0.5 + 0.5) * h;
+        if (!canPlace(x, y)) continue;
+        placed.push([x, y]);
+        const tag = pinPool[used++];
+        tag.className = 'cor-pin';
+        tag.style.left = `${x}px`;
+        tag.style.top = `${y}px`;
+        tag.textContent = spins[i].latin;
+      }
+    } else if (state.pinMode === 'coronaries') {
+      for (const ent of state.entities.values()) {
+        if (used >= 10) break;
+        if (ent.id === state.selectedId || !ent.cachedCenter) continue;
+        if (ent.subtype !== 'artery' && ent.subtype !== 'vein') continue;
+        if (!ent.meshes[0]?.visible) continue;
+        _projVec.copy(ent.cachedCenter).multiply(heartAssembly.scale).project(camera);
+        if (_projVec.z > 1) continue;
+        const x = (_projVec.x * 0.5 + 0.5) * w;
+        const y = (-_projVec.y * 0.5 + 0.5) * h;
+        if (!canPlace(x, y)) continue;
+        placed.push([x, y]);
+        const tag = pinPool[used++];
+        tag.className = ent.subtype === 'vein' ? 'cor-pin vein' : 'cor-pin';
+        tag.style.left = `${x}px`;
+        tag.style.top = `${y}px`;
+        tag.textContent = ent.latin.length > 28 ? ent.latin.slice(0, 26) + '…' : ent.latin;
+      }
+    }
   }
 
-  if (state.pinMode === 'coronaries') {
-    for (const ent of state.entities.values()) {
-      if (ent.id === state.selectedId) continue;
-      if (ent.subtype !== 'artery' && ent.subtype !== 'vein') continue;
-      if (!ent.meshes.some(m => m.visible)) continue;
-      const box = getEntityBox(ent);
-      if (box.isEmpty()) continue;
-      const pr = box.getCenter(new THREE.Vector3()).project(camera);
-      if (pr.z > 1) continue;
-      const x = (pr.x * 0.5 + 0.5) * w;
-      const y = (-pr.y * 0.5 + 0.5) * h;
-      if (!canPlace(x, y)) continue;
-      placed.push([x, y]);
-      const tag = document.createElement('div');
-      tag.className = `cor-pin ${ent.subtype === 'vein' ? 'vein' : ''}`;
-      tag.style.left = `${x}px`;
-      tag.style.top = `${y}px`;
-      tag.textContent = ent.latin.length > 28 ? ent.latin.slice(0, 26) + '…' : ent.latin;
-      pinsLayer.appendChild(tag);
-      if (placed.length >= 10) break;
-    }
+  for (let i = used; i < PIN_POOL_SIZE; i++) {
+    pinPool[i].classList.add('hidden');
   }
 }
 
@@ -519,7 +599,7 @@ document.getElementById('btnActIsolate').onclick = (ev) => {
   if (iso) focusEntity(e);
 };
 
-// --- GUIDED DISSECTION TOUR & 3D QUIZ ---
+// --- GUIDED DISSECTION TOUR, MI SIMULATOR & 3D QUIZ ---
 function startGuidedTour(idx) {
   activeQuiz = null;
   activeTourIdx = (idx + GUIDED_TOURS.length) % GUIDED_TOURS.length;
@@ -530,10 +610,9 @@ function startGuidedTour(idx) {
   state.bloodFlowEnabled = t.bloodFlow;
   state.pinMode = t.pinMode;
   state.activeOcclusionKeywords = null;
+  state.activeOcclusionId = null;
   clearSelection();
-  camera.position.set(...t.camera);
-  controls.target.copy(heartBounds.center);
-  controls.update();
+  flyCameraTo(t.camera, [heartBounds.center.x, heartBounds.center.y, heartBounds.center.z], 560);
   refreshAllVisuals();
   closeSheet();
 
@@ -553,6 +632,7 @@ function startQuiz() {
   state.ghostMyocardium = true;
   state.colorMode = 'atlas';
   state.activeOcclusionKeywords = null;
+  state.activeOcclusionId = null;
   clearSelection();
   refreshAllVisuals();
   closeSheet();
@@ -564,7 +644,7 @@ function showCurrentQuizQuestion() {
   if (activeQuiz.idx >= QUIZ_QUESTIONS.length) {
     showBanner(
       `3D Sınav Tamamlandı! Skor: ${activeQuiz.score} / ${activeQuiz.total}`,
-      'Tebrikler! İstediğin zaman tekrar başlatıp koroner ve kalp yapılarını 3D üzerinde pekiştirebilirsin.',
+      'Harika! İstediğin zaman tekrar başlatıp koroner ve kalp yapılarını 3D üzerinde pekiştirebilirsin.',
       [{ label: 'Tekrar Çöz', primary: true, onClick: startQuiz }]
     );
     activeQuiz = null;
@@ -580,8 +660,7 @@ function showCurrentQuizQuestion() {
 
 function handleQuizTap(ent) {
   const q = QUIZ_QUESTIONS[activeQuiz.idx];
-  const ok = checkQuizAnswer(q, ent);
-  if (ok) {
+  if (checkQuizAnswer(q, ent)) {
     activeQuiz.score++;
     toast('Doğru!');
     showBanner(
@@ -600,7 +679,9 @@ function activateMIScenario(sc) {
   state.ghostMyocardium = true;
   state.colorMode = 'atlas';
   state.pinMode = 'coronaries';
+  state.heartbeatEnabled = true;
   state.activeOcclusionKeywords = sc.arteryKeywords;
+  state.activeOcclusionId = sc.id;
   clearSelection();
   refreshAllVisuals();
   closeSheet();
@@ -613,17 +694,55 @@ function activateMIScenario(sc) {
 
 // --- TABS ---
 function renderLayersTab() {
-  const activeMod = manifest.modules.find(m => m.id === state.activeModuleId);
+  const inv = getAnatomicalInventory(state);
   sheetBody.innerHTML = `
+    <div class="section-label">Hızlı Koroner & Diseksiyon Modları</div>
+    <div id="presetGrid" class="grid-2"></div>
+
+    <div class="section-label">Anatomik Katmanlar (Tüm Modüllerde Çalışır)</div>
+    <div id="subList"></div>
+
     <div class="section-label">Kalp Modülü Seç (GPU Tek Modül Yükler)</div>
     <div id="modList"></div>
-    ${activeMod && activeMod.type === 'layered' ? `
-      <div class="section-label">Hızlı Koroner & Diseksiyon Modları</div>
-      <div id="presetGrid" class="grid-2"></div>
-      <div class="section-label">Kalp Katmanları</div>
-      <div id="layerList"></div>
-    ` : ''}
   `;
+
+  const pg = document.getElementById('presetGrid');
+  Object.entries(COR_PRESETS).forEach(([k, p]) => {
+    const b = document.createElement('button');
+    b.className = 'tile-btn';
+    b.textContent = p.label;
+    b.onclick = () => { applyCorPreset(state, k); refreshAllVisuals(); renderLayersTab(); closeSheet(); };
+    pg.appendChild(b);
+  });
+
+  // Universal per-subtype dissection sliders (works on 89-part bp3d_89_cor, tuwien, zanatomy!)
+  const sl = document.getElementById('subList');
+  SUBTYPE_CATEGORIES.forEach(cat => {
+    const cnt = inv[cat.id] || 0;
+    if (cnt === 0) return;
+    const st = state.subtypes[cat.id];
+    const row = document.createElement('div');
+    row.className = 'sys-row';
+    row.innerHTML = `
+      <div class="sys-head">
+        <div class="sys-name">
+          <span class="sys-dot" style="background:${cat.color}"></span>
+          <div><div>${cat.name}</div><div class="sys-meta">${cat.tr} • ${cnt} yapı</div></div>
+        </div>
+        <button class="toggle-btn ${st.visible ? 'on' : ''}">${st.visible ? 'AÇIK' : 'KAPALI'}</button>
+      </div>
+      <div class="slider-row">
+        <span>Saydamlık</span>
+        <input type="range" min="0.1" max="1" step="0.05" value="${st.opacity}" />
+        <span>${Math.round(st.opacity * 100)}%</span>
+      </div>
+    `;
+    row.querySelector('button').onclick = () => { st.visible = !st.visible; refreshAllVisuals(); renderLayersTab(); };
+    const rng = row.querySelector('input');
+    const sp = row.querySelectorAll('.slider-row span')[1];
+    rng.oninput = (ev) => { st.opacity = parseFloat(ev.target.value); sp.textContent = `${Math.round(st.opacity * 100)}%`; refreshAllVisuals(); };
+    sl.appendChild(row);
+  });
 
   const modList = document.getElementById('modList');
   manifest.modules.forEach(m => {
@@ -647,43 +766,6 @@ function renderLayersTab() {
     };
     modList.appendChild(row);
   });
-
-  if (activeMod && activeMod.type === 'layered') {
-    const pg = document.getElementById('presetGrid');
-    Object.entries(COR_PRESETS).forEach(([k, p]) => {
-      const b = document.createElement('button');
-      b.className = 'tile-btn';
-      b.textContent = p.label;
-      b.onclick = () => { applyCorPreset(state, k); refreshAllVisuals(); renderLayersTab(); closeSheet(); };
-      pg.appendChild(b);
-    });
-
-    const ll = document.getElementById('layerList');
-    activeMod.layers.forEach(l => {
-      const st = state.layers[l.id];
-      const row = document.createElement('div');
-      row.className = 'sys-row';
-      row.innerHTML = `
-        <div class="sys-head">
-          <div class="sys-name">
-            <span class="sys-dot" style="background:${l.color}"></span>
-            <div><div>${l.name}</div><div class="sys-meta">${l.tr} • ${l.sizeMB || 0} MB</div></div>
-          </div>
-          <button class="toggle-btn ${st.visible ? 'on' : ''}">${st.visible ? 'AÇIK' : 'KAPALI'}</button>
-        </div>
-        <div class="slider-row">
-          <span>Saydamlık</span>
-          <input type="range" min="0.1" max="1" step="0.05" value="${st.opacity}" />
-          <span>${Math.round(st.opacity * 100)}%</span>
-        </div>
-      `;
-      row.querySelector('button').onclick = () => { st.visible = !st.visible; refreshAllVisuals(); renderLayersTab(); };
-      const sl = row.querySelector('input');
-      const sp = row.querySelectorAll('.slider-row span')[1];
-      sl.oninput = (ev) => { st.opacity = parseFloat(ev.target.value); sp.textContent = `${Math.round(st.opacity * 100)}%`; refreshAllVisuals(); };
-      ll.appendChild(row);
-    });
-  }
 }
 
 function applyClip() {
@@ -701,12 +783,13 @@ function renderViewTab() {
       <button id="btnBeat" class="tile-btn ${state.heartbeatEnabled ? 'active' : ''}">Kalp Atımı</button>
     </div>
 
-    <div class="section-label">Renklendirme, Miyokard & Pinler</div>
+    <div class="section-label">Renklendirme, Miyokard, Pin & EKG</div>
     <div class="grid-2">
       <button id="mNat" class="tile-btn ${state.colorMode === 'natural' ? 'active' : ''}">Doğal (PBR)</button>
       <button id="mAtl" class="tile-btn ${state.colorMode === 'atlas' ? 'active' : ''}">Atlas (Arter/Ven)</button>
       <button id="btnGhost" class="tile-btn ${state.ghostMyocardium ? 'active' : ''}">Şeffaf Miyokard</button>
       <button id="btnCorPins" class="tile-btn ${state.pinMode === 'coronaries' ? 'active' : ''}">Koroner Pinleri</button>
+      <button id="btnEcgToggle" class="tile-btn ${state.ecgVisible ? 'active' : ''}">Canlı EKG Şeridi</button>
     </div>
 
     <div class="section-label">Tıbbi Kesitler (Sectio Cordis)</div>
@@ -739,6 +822,11 @@ function renderViewTab() {
     state.pinMode = state.pinMode === 'coronaries' ? 'selected' : 'coronaries';
     renderViewTab();
   };
+  document.getElementById('btnEcgToggle').onclick = () => {
+    state.ecgVisible = !state.ecgVisible;
+    updateEcgDockVisibility();
+    renderViewTab();
+  };
 
   const mc = document.getElementById('medCuts');
   Object.entries(MEDICAL_CUT_PRESETS).forEach(([, cfg]) => {
@@ -765,16 +853,16 @@ function renderViewTab() {
     const b = document.createElement('button');
     b.className = 'tile-btn';
     b.textContent = lbl;
-    b.onclick = () => { camera.position.set(...pos); controls.target.set(...tgt); controls.update(); closeSheet(); };
+    b.onclick = () => { flyCameraTo(pos, tgt, 480); closeSheet(); };
     cg.appendChild(b);
   });
 
   document.getElementById('btnReset').onclick = () => {
     for (const e of state.entities.values()) { e.hidden = false; e.faded = false; }
+    for (const sc of Object.values(state.subtypes)) { sc.visible = true; sc.opacity = 1.0; }
     state.ghostMyocardium = false;
     state.conductionEnabled = false;
     state.bloodFlowEnabled = false;
-    state.heartbeatEnabled = false;
     state.sliceEnabled = false;
     closeBanner();
     applyClip();
@@ -793,10 +881,13 @@ function renderLearnTab() {
       <button id="btnStartQuiz" class="tile-btn active">3D Pratik Quiz</button>
     </div>
 
-    <div class="section-label">Koroner Tıkanıklık (MI) & EKG Simülatörü</div>
+    <div class="section-label">Koroner Tıkanıklık (MI) & Canlı STEMI EKG</div>
     <div id="miGrid" class="grid-2"></div>
 
-    <div class="section-label">Ders Adımları (Doğrudan Git)</div>
+    <div class="section-label">Oskültasyon & Kalp Sesleri (Canlı Dinle)</div>
+    <div id="ausGrid" class="grid-2"></div>
+
+    <div class="section-label">Ders Adımları</div>
     <div id="tourList"></div>
   `;
 
@@ -806,10 +897,29 @@ function renderLearnTab() {
   const mg = document.getElementById('miGrid');
   MI_SCENARIOS.forEach(sc => {
     const b = document.createElement('button');
-    b.className = 'tile-btn';
+    b.className = `tile-btn ${state.activeOcclusionId === sc.id ? 'active' : ''}`;
     b.innerHTML = `${sc.title}<br/><small style="color:#94a3b8;font-weight:500">${sc.ecg.split(' ')[0]}</small>`;
     b.onclick = () => activateMIScenario(sc);
     mg.appendChild(b);
+  });
+
+  const ag = document.getElementById('ausGrid');
+  Object.values(AUSCULTATION_PROFILES).forEach(ap => {
+    const isAct = soundEngine.isEnabled() && soundEngine.getProfile() === ap.id;
+    const b = document.createElement('button');
+    b.className = `tile-btn ${isAct ? 'active' : ''}`;
+    b.innerHTML = `${ap.label}<br/><small style="color:#94a3b8;font-weight:500">${ap.focus}</small>`;
+    b.onclick = () => {
+      soundEngine.setProfile(ap.id);
+      soundEngine.setEnabled(true);
+      state.heartbeatEnabled = true;
+      btnSoundQuick.textContent = '🔊';
+      showBanner(`Oskültasyon: ${ap.label} (${ap.focus})`, ap.desc, [
+        { label: 'Sesi Kapat', onClick: () => { soundEngine.setEnabled(false); btnSoundQuick.textContent = '🔇'; closeBanner(); } }
+      ]);
+      closeSheet();
+    };
+    ag.appendChild(b);
   });
 
   const tl = document.getElementById('tourList');
@@ -940,6 +1050,7 @@ async function init() {
   if (manifest.modules && manifest.modules.length) {
     await switchModule(manifest.modules[0].id);
   }
+  updateEcgDockVisibility();
 }
 
 window.addEventListener('resize', () => {
@@ -953,19 +1064,41 @@ let frame = 0;
 function animate() {
   requestAnimationFrame(animate);
   const t = clock.getElapsedTime();
+  const phase = (t * 1.16) % 1.0; // ~70 bpm
 
-  // Optional 70 bpm physiological heartbeat pulse
+  // Smooth cubic-eased camera flight
+  if (camFlight) {
+    const p = Math.min(1, (performance.now() - camFlight.startTime) / camFlight.duration);
+    const ease = 1 - Math.pow(1 - p, 3);
+    camera.position.lerpVectors(camFlight.startPos, camFlight.endPos, ease);
+    controls.target.lerpVectors(camFlight.startTgt, camFlight.endTgt, ease);
+    if (p >= 1) camFlight = null;
+  }
+
+  // Physiological heartbeat pulse synced with ECG QRS (phase 0.24..0.50)
   if (state.heartbeatEnabled) {
-    const phase = (t * 1.16) % 1.0;
-    const systole = phase < 0.25 ? Math.sin((phase / 0.25) * Math.PI) : 0;
-    const s = 1.0 - systole * 0.035;
-    heartAssembly.scale.set(s, 1.0 + systole * 0.015, s);
+    const systole = (phase >= 0.24 && phase <= 0.50) ? Math.sin(((phase - 0.24) / 0.26) * Math.PI) : 0;
+    const s = 1.0 - systole * 0.032;
+    heartAssembly.scale.set(s, 1.0 + systole * 0.014, s);
   } else if (heartAssembly.scale.x !== 1) {
     heartAssembly.scale.set(1, 1, 1);
   }
 
   conductionOverlay.update(t);
   bloodFlowOverlay.update(t);
+  soundEngine.update(phase);
+
+  // Live synced ECG strip (Normal vs STEMI vs LMCA Depression)
+  if ((frame % 2) === 0 && !ecgDock.classList.contains('hidden')) {
+    const occId = state.activeOcclusionId;
+    const ecgMode = occId === 'lmca' ? 'depression' : (occId ? 'stemi' : 'normal');
+    const leadLbl = occId === 'lad' ? 'V1–V4 (STEMI)'
+      : occId === 'rca' ? 'II, III, aVF (STEMI)'
+      : occId === 'lcx' ? 'I, aVL, V5–V6 (STEMI)'
+      : occId === 'lmca' ? 'aVR / Yaygın ST↓'
+      : 'DII (Normal Sinüs)';
+    ecgMonitor.render(phase, { mode: ecgMode, leadLabel: leadLbl, bpm: 70 });
+  }
 
   controls.update();
   renderer.render(scene, camera);

@@ -1,5 +1,8 @@
 /**
  * Pure Cardiology Atlas State & Visual Engine (Node-testable, zero DOM dependency)
+ * Cycle 1 Upgrade: Universal Subtype Dissection works across ALL heart modules
+ * (including 89-part bp3d_89_cor, tuwien_heart, sculpted heart & Z-Anatomy 6-layer),
+ * plus clickable branch resolution for hierarchical coronary navigation.
  */
 
 export const COR_ATLAS_PALETTE = {
@@ -11,54 +14,71 @@ export const COR_ATLAS_PALETTE = {
   heart:  0x9f2b2b
 };
 
+export const SUBTYPE_CATEGORIES = [
+  { id: 'artery', name: 'Arteriae coronariae',   tr: 'Koroner Arterler (LMCA, LAD, LCX, RCA)', color: '#dc2626' },
+  { id: 'vein',   name: 'Venae cardiacae',       tr: 'Kardiyak Venler & Sinus Coronarius',     color: '#2563eb' },
+  { id: 'heart',  name: 'Myocardium & Odacıklar',tr: 'Atriyumlar, Ventriküller, Aurikulalar',  color: '#991b1b' },
+  { id: 'valve',  name: 'Valvae & İç Yapılar',   tr: 'Kapakçıklar, Papiller Kaslar, Chordae',  color: '#e2d5c3' },
+  { id: 'vessel', name: 'Vasa Magna',            tr: 'Aorta, Truncus Pulmonalis, Vv. Cavae',   color: '#b91c1c' },
+  { id: 'nerve',  name: 'Plexus Cardiacus',      tr: 'Kardiyak Sinirler & Otonom Dallar',      color: '#eab308' }
+];
+
 export const COR_PRESETS = {
   full_cor: {
     label: 'Tam Kalp & Koronerler',
     ghostMyocardium: false,
     colorMode: 'natural',
-    layers: ['coronary_arteries', 'cardiac_veins', 'chambers_myocardium', 'valves_interior', 'great_vessels']
+    subtypes: ['artery', 'vein', 'heart', 'valve', 'vessel']
   },
   coronary_glass: {
     label: 'Şeffaf Miyokard + Koroner',
     ghostMyocardium: true,
     colorMode: 'atlas',
-    layers: ['coronary_arteries', 'cardiac_veins', 'chambers_myocardium', 'great_vessels']
+    subtypes: ['artery', 'vein', 'heart', 'vessel']
   },
   coronary_only: {
     label: 'Sadece Koroner Ağacı',
     ghostMyocardium: false,
     colorMode: 'atlas',
-    layers: ['coronary_arteries', 'cardiac_veins']
+    subtypes: ['artery', 'vein']
   },
   valves_only: {
     label: 'Kapakçıklar & İç Yapılar',
     ghostMyocardium: true,
     colorMode: 'natural',
-    layers: ['valves_interior', 'chambers_myocardium']
+    subtypes: ['valve', 'heart']
   }
 };
 
 export const MEDICAL_CUT_PRESETS = {
-  four_chamber: { label: '4-Odacık (Coronalis)', axis: 'coronal', value: 0.02 },
-  psax:         { label: 'Kısa Eksen (PSAX)',    axis: 'axial',   value: -0.02 },
+  four_chamber: { label: '4-Odacık (Coronalis)', axis: 'coronal',  value: 0.02 },
+  psax:         { label: 'Kısa Eksen (PSAX)',    axis: 'axial',    value: -0.02 },
   plax:         { label: 'Uzun Eksen (PLAX)',    axis: 'sagittal', value: 0.0 }
 };
 
 export function createCorState() {
+  const subtypes = {};
+  for (const c of SUBTYPE_CATEGORIES) {
+    subtypes[c.id] = { visible: true, opacity: 1.0 };
+  }
   return {
     activeModuleId: null,
     layers: {},
+    subtypes,          // Universal per-anatomy-category visibility & opacity!
     entities: new Map(),
     surfacePins: {},
     selectedId: null,
     isolateMode: false,
     ghostMyocardium: false,
     colorMode: 'natural',
-    pinMode: 'coronaries', // 'selected' | 'coronaries'
+    pinMode: 'coronaries',
     conductionEnabled: false,
     bloodFlowEnabled: false,
-    heartbeatEnabled: false,
-    activeOcclusionKeywords: null, // array of keywords when MI Simulator is active
+    heartbeatEnabled: true, // Alive 70 bpm cardiac cycle synced with live ECG!
+    ecgVisible: true,
+    auscultationProfile: 'normal',
+    activeOcclusionKeywords: null,
+    activeOcclusionId: null,
     sliceEnabled: false,
     sliceAxis: 'coronal',
     sliceValue: 0
@@ -71,6 +91,10 @@ export function clearAllEntities(state) {
   state.selectedId = null;
   state.isolateMode = false;
   state.activeOcclusionKeywords = null;
+  state.activeOcclusionId = null;
+  for (const c of SUBTYPE_CATEGORIES) {
+    state.subtypes[c.id] = { visible: true, opacity: 1.0 };
+  }
   return count;
 }
 
@@ -111,6 +135,7 @@ export function registerCardiacMesh(state, { layerId, meshName, latin, name, ta2
       subtype: finalSub,
       region: region || 'Cor',
       meshes: [],
+      cachedCenter: null,
       hidden: false,
       faded: false
     };
@@ -128,12 +153,18 @@ export function applyCorPreset(state, presetKey) {
   state.isolateMode = false;
   state.selectedId = null;
   state.activeOcclusionKeywords = null;
+  state.activeOcclusionId = null;
 
   const enabled = [];
-  for (const [lid, cfg] of Object.entries(state.layers)) {
-    const on = preset.layers.includes(lid);
+  for (const [sid, cfg] of Object.entries(state.subtypes)) {
+    const on = preset.subtypes.includes(sid);
     cfg.visible = on;
-    if (on) enabled.push(lid);
+    cfg.opacity = 1.0;
+    if (on) enabled.push(sid);
+  }
+  for (const cfg of Object.values(state.layers)) {
+    cfg.visible = true;
+    cfg.opacity = 1.0;
   }
   for (const ent of state.entities.values()) {
     ent.hidden = false;
@@ -150,11 +181,12 @@ export function isEntityOccluded(state, ent) {
 
 export function computeCardiacVisual(state, ent) {
   const layerCfg = state.layers[ent.layerId] || { visible: true, opacity: 1.0 };
+  const subCfg = state.subtypes[ent.subtype] || { visible: true, opacity: 1.0 };
   const isSelected = ent.id === state.selectedId;
   const isOccluded = isEntityOccluded(state, ent);
-  const visible = layerCfg.visible && !ent.hidden && (!state.isolateMode || isSelected);
+  const visible = layerCfg.visible && subCfg.visible && !ent.hidden && (!state.isolateMode || isSelected);
 
-  let opacity = layerCfg.opacity;
+  let opacity = Math.min(layerCfg.opacity, subCfg.opacity);
   if (state.ghostMyocardium && (ent.layerId === 'chambers_myocardium' || ent.subtype === 'heart') && !isSelected && !isOccluded) {
     opacity = Math.min(opacity, 0.16);
   }
@@ -164,7 +196,7 @@ export function computeCardiacVisual(state, ent) {
   let colorHex = state.colorMode === 'atlas'
     ? (COR_ATLAS_PALETTE[ent.subtype] ?? COR_ATLAS_PALETTE.heart)
     : null;
-  if (isOccluded) colorHex = 0xf97316; // Bright clinical warning orange for occluded coronary branch
+  if (isOccluded) colorHex = 0xf97316;
 
   return {
     visible,
@@ -202,6 +234,29 @@ export function getAnatomicalInventory(state) {
   return counts;
 }
 
+export function findEntityByBranchName(state, branchText) {
+  if (!branchText) return null;
+  const tokens = branchText
+    .toLowerCase()
+    .replace(/[()/,]/g, ' ')
+    .split(/\s+/)
+    .filter(t => t.length >= 3 && !['ramus', 'rr.', 've', 'ile', 'dal'].includes(t));
+  let best = null;
+  let bestScore = 0;
+  for (const ent of state.entities.values()) {
+    const hay = `${ent.latin} ${ent.name}`.toLowerCase();
+    let score = 0;
+    for (const tk of tokens) {
+      if (hay.includes(tk)) score++;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      best = ent;
+    }
+  }
+  return bestScore > 0 ? best : null;
+}
+
 export function checkQuizAnswer(question, ent) {
   if (!question || !ent) return false;
   const hay = `${ent.latin} ${ent.name}`.toLowerCase();
@@ -213,7 +268,8 @@ export function searchCardiacAtlas(state, query, limit = 60) {
   const out = [];
   for (const ent of state.entities.values()) {
     const lcfg = state.layers[ent.layerId];
-    if (lcfg && !lcfg.visible) continue;
+    const scfg = state.subtypes[ent.subtype];
+    if ((lcfg && !lcfg.visible) || (scfg && !scfg.visible)) continue;
     if (!q || ent.latin.toLowerCase().includes(q) || ent.name.toLowerCase().includes(q) || (ent.ta2 && ent.ta2.includes(q))) {
       out.push(ent);
     }

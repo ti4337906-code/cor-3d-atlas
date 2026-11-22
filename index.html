@@ -18,10 +18,18 @@
   <!-- Sade ust kontrol (ekranin %90'i saf 3D kalp) -->
   <header class="minimal-top">
     <button id="btnMenu" class="fab-pill">☰ Cor 3D</button>
-    <button id="btnSearch" class="fab-pill">Ara</button>
+    <div class="top-right">
+      <button id="btnSoundQuick" class="fab-pill icon-pill" title="Kalp Sesi">🔇</button>
+      <button id="btnSearch" class="fab-pill">Ara</button>
+    </div>
   </header>
 
-  <!-- Rehberli Diseksiyon / 3D Quiz Aktif Ust Karti -->
+  <!-- Canli Senkronize EKG Seridi (Normal / STEMI) -->
+  <div id="ecgDock" class="ecg-dock">
+    <canvas id="ecgCanvas" width="210" height="44"></canvas>
+  </div>
+
+  <!-- Rehberli Diseksiyon / MI / 3D Quiz Aktif Ust Karti -->
   <div id="activeBanner" class="active-banner hidden">
     <div class="banner-head">
       <strong id="bannerTitle">-</strong>

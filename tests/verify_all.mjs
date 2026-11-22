@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { sampleECGVoltage, AUSCULTATION_PROFILES } from '../src/ecg-auscultation.js';
+import { SUBTYPE_CATEGORIES, findEntityByBranchName } from '../src/cor-core.js';
 import {
   COR_ATLAS_PALETTE,
   COR_PRESETS,
@@ -175,4 +177,48 @@ for (let r = 1; r <= 3; r++) {
   });
 }
 
-console.log(`\nTUM COR 3D v2 TESTLERI BASARILI: ${passed}/${passed} gecti.`);
+
+
+// 12. Real-Time ECG STEMI vs Normal vs Depression Waveform (3x)
+for (let r = 1; r <= 3; r++) {
+  runTest(`Canli EKG Dalga Formu — Normal / STEMI / ST Depresyon (Tur ${r}/3)`, () => {
+    const rPeak = sampleECGVoltage(0.26, 'normal');
+    const stNorm = sampleECGVoltage(0.38, 'normal');
+    const stStemi = sampleECGVoltage(0.38, 'stemi');
+    const stDepr = sampleECGVoltage(0.38, 'depression');
+    assert.ok(rPeak > 0.7, 'R peak should be prominent');
+    assert.ok(stStemi > stNorm + 0.25, 'STEMI must elevate ST segment');
+    assert.ok(stDepr < stNorm - 0.15, 'LMCA depression must depress ST segment');
+    assert.ok(Object.keys(AUSCULTATION_PROFILES).length >= 4);
+  });
+}
+
+// 13. Universal Subtype Dissection across standalone 89-part modules (3x)
+for (let r = 1; r <= 3; r++) {
+  runTest(`Evrensel Alt-Katman Soyma (Tur ${r}/3)`, () => {
+    const st = makeHeartFixture();
+    assert.equal(SUBTYPE_CATEGORIES.length, 6);
+    const lad = [...st.entities.values()].find(e => e.latin.includes('LAD'));
+    assert.equal(computeCardiacVisual(st, lad).visible, true);
+    st.subtypes.artery.visible = false;
+    assert.equal(computeCardiacVisual(st, lad).visible, false);
+    st.subtypes.artery.visible = true;
+    st.subtypes.artery.opacity = 0.5;
+    assert.equal(computeCardiacVisual(st, lad).transparent, true);
+  });
+}
+
+// 14. Clickable Coronary Branch Chip Resolver (3x)
+[
+  ['Ramus interventricularis anterior (LAD)', 'LAD'],
+  ['Arteria coronaria dextra (RCA)', 'RCA'],
+  ['Sinus coronarius', 'Sinus']
+].forEach(([branchLabel, expected], idx) => {
+  runTest(`Tiklanabilir Koroner Dal Cozumleyici (${idx + 1}/3: ${expected})`, () => {
+    const st = makeHeartFixture();
+    const match = findEntityByBranchName(st, branchLabel);
+    assert.ok(match && match.latin.includes(expected));
+  });
+});
+
+console.log(`\nTUM COR 3D v3 TESTLERI BASARILI: ${passed}/${passed} gecti.`);

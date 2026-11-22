@@ -1,10 +1,10 @@
 """
 Blender 5.x Converter for Jack-ksrct/AngioSight3D high-detail coronary heart assets:
   1. 89-region BodyParts3D 4.0 Heart & Coronary Assembly (bodyparts3d-heart.obj + anatomyLabels.js)
-     -> maps every region ID to official Latin TA2 / English anatomical name, applies smooth
-        shading and crisp coronary/vein/myocardium materials -> public/models/bp3d_89_cor.glb
+     -> maps every region ID (including .001 suffixes & material groups) to official Latin TA2,
+        applies smooth shading + crisp coronary/vein/myocardium materials -> bp3d_89_cor.glb
   2. Sculpted Coronary Heart ('Cardiac Anatomy: Coronary arteries of the heart' by HannahNewey)
-     -> converts glTF/GLB/OBJ scene with packed textures -> public/models/hannah_coronary_heart.glb
+     -> converts glTF/GLB scene with packed textures -> hannah_coronary_heart.glb
 """
 import glob
 import json
@@ -30,7 +30,6 @@ label_map = {}
 label_files = glob.glob(os.path.join(repo_dir, "**", "anatomyLabels.*"), recursive=True)
 if label_files:
     txt = open(label_files[0], encoding="utf-8", errors="replace").read()
-    # Match entries like 'FMA7088': { label: '...', group: '...' } or "BP3D_...": { name: '...' }
     for m in re.finditer(r"['\"]([A-Za-z0-9_.:-]+)['\"]\s*:\s*\{([^}]+)\}", txt):
         key = m.group(1).strip()
         body = m.group(2)
@@ -41,7 +40,6 @@ if label_files:
                 "label": lm.group(1).strip(),
                 "group": gm.group(1).strip().lower() if gm else ""
             }
-    # Also match simple key: 'Label' pairs
     if not label_map:
         for m in re.finditer(r"['\"]([A-Za-z0-9_.:-]+)['\"]\s*:\s*['\"]([^'\"]{3,})['\"]", txt):
             label_map[m.group(1).strip().lower()] = {"label": m.group(2).strip(), "group": ""}
@@ -52,6 +50,7 @@ ENGLISH_TO_TA2 = [
     ("left coronary artery", "Arteria coronaria sinistra (LMCA)"),
     ("anterior interventricular", "Ramus interventricularis anterior (LAD)"),
     ("circumflex branch", "Ramus circumflexus (LCX)"),
+    ("circumflex", "Ramus circumflexus (LCX)"),
     ("diagonal", "Ramus diagonalis (LAD)"),
     ("left marginal", "Ramus marginalis sinister (OM)"),
     ("obtuse marginal", "Ramus marginalis sinister (OM)"),
@@ -120,7 +119,6 @@ def lookup_region(raw_name):
     for c in cands:
         if c in label_map:
             return label_map[c]["label"], label_map[c]["group"]
-    # Try substring match on FMA/FJ IDs
     m = re.search(r"(fj\d+|fma\d+|bp\d+)", cleaned.lower())
     if m and m.group(1) in label_map:
         return label_map[m.group(1)]["label"], label_map[m.group(1)]["group"]
@@ -135,24 +133,26 @@ if bp3d_objs:
     obj_path = bp3d_objs[0]
     print(f"[AngioSight] Importing 89-part BodyParts3D heart: {obj_path}")
     if hasattr(bpy.ops.wm, "obj_import"):
-        bpy.ops.wm.obj_import(filepath=obj_path)
+        bpy.ops.wm.obj_import(filepath=obj_path, use_split_objects=True, use_split_groups=True)
     else:
         bpy.ops.import_scene.obj(filepath=obj_path)
 
     meshes = [o for o in bpy.data.objects if o.type == "MESH"]
-    # If OBJ imported as a single combined mesh with multiple materials/groups, split by material
-    if len(meshes) == 1 and len(meshes[0].data.materials) > 1:
-        bpy.ops.object.select_all(action="DESELECT")
-        meshes[0].select_set(True)
-        bpy.context.view_layer.objects.active = meshes[0]
-        bpy.ops.mesh.separate(type="MATERIAL")
+    # If OBJ still has multi-material meshes, split by material
+    if len(meshes) <= 2:
+        for mobj in list(meshes):
+            if len(mobj.data.materials) > 1:
+                bpy.ops.object.select_all(action="DESELECT")
+                mobj.select_set(True)
+                bpy.context.view_layer.objects.active = mobj
+                bpy.ops.mesh.separate(type="MATERIAL")
         meshes = [o for o in bpy.data.objects if o.type == "MESH"]
 
     print(f"[AngioSight] Total separated BodyParts3D heart meshes: {len(meshes)}")
     for idx, o in enumerate(meshes):
         raw_n = o.name
         if o.data.materials and o.data.materials[0]:
-            mat_n = o.data.materials[0].name
+            mat_n = re.sub(r"\.\d{3}$", "", o.data.materials[0].name)
             if raw_n.lower().startswith(("bodyparts", "mesh", "object")) and mat_n:
                 raw_n = mat_n
         eng_label, grp = lookup_region(raw_n)
@@ -176,7 +176,6 @@ if bp3d_objs:
         else:
             bp3d_inventory["chambers"].append(ta2_label)
 
-        # Smooth shading for clean anatomical appearance
         for poly in o.data.polygons:
             poly.use_smooth = True
 
@@ -185,7 +184,7 @@ if bp3d_objs:
         bsdf = mat.node_tree.nodes.get("Principled BSDF")
         if bsdf:
             bsdf.inputs["Base Color"].default_value = rgba
-            bsdf.inputs["Roughness"].default_value = 0.42 if subtype in ("artery", "vein") else 0.55
+            bsdf.inputs["Roughness"].default_value = 0.40 if subtype in ("artery", "vein") else 0.54
         o.data.materials.clear()
         o.data.materials.append(mat)
 
@@ -225,7 +224,7 @@ if hannah_src:
         if o.type == "MESH":
             for poly in o.data.polygons:
                 poly.use_smooth = True
-            eng = o.name.replace("_", " ").strip()
+            eng = re.sub(r"\.\d{3}$", "", o.name).replace("_", " ").strip()
             ta2 = to_ta2(eng)
             sub, _ = classify_part(eng + " " + ta2)
             o["anat_system"] = "hannah_coronary_heart"

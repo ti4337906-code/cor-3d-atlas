@@ -78,7 +78,7 @@ export async function runCorBenchmarkSuite(ctx) {
   // 4. Pin & Focus Projection Accuracy
   const probe = Array.from(state.entities.values()).find(e => e.subtype === 'artery') || Array.from(state.entities.values())[0];
   if (probe) {
-    selectEntity(probe, true);
+    selectEntity(probe, true, true);
     const box = getEntityBox(probe);
     const c = box.getCenter(camera.position.clone().set(0, 0, 0));
     const proj = c.project(camera);
