@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {
   COR_ATLAS_PALETTE,
   COR_PRESETS,
+  MEDICAL_CUT_PRESETS,
   createCorState,
   clearAllEntities,
   registerCardiacMesh,
@@ -9,11 +10,13 @@ import {
   computeCardiacVisual,
   toggleIsolate,
   getActiveSurfacePins,
+  getAnatomicalInventory,
+  checkQuizAnswer,
   searchCardiacAtlas,
   computeSafeFocusPose,
   computeClipPlaneConfig
 } from '../src/cor-core.js';
-import { findCardiologyInfo } from '../src/cardiology-db.js';
+import { findCardiologyInfo, MI_SCENARIOS, GUIDED_TOURS, QUIZ_QUESTIONS } from '../src/cardiology-db.js';
 import { formatCorBenchmarkReport } from '../src/benchmark.js';
 
 let passed = 0;
@@ -61,19 +64,58 @@ for (let r = 1; r <= 3; r++) {
   });
 }
 
-// 2. Coronary Territory & ECG Clinical Database (3x)
+// 2. MI Occlusion Simulator Highlighting (3x)
+for (let r = 1; r <= 3; r++) {
+  runTest(`Koroner MI Tikaniklik Vurgusu (Tur ${r}/3)`, () => {
+    const st = makeHeartFixture();
+    const ladSc = MI_SCENARIOS.find(s => s.id === 'lad');
+    st.activeOcclusionKeywords = ladSc.arteryKeywords;
+    const lad = [...st.entities.values()].find(e => e.latin.includes('LAD'));
+    const rca = [...st.entities.values()].find(e => e.latin.includes('RCA'));
+    assert.equal(computeCardiacVisual(st, lad).isOccluded, true);
+    assert.equal(computeCardiacVisual(st, lad).colorHex, 0xf97316);
+    assert.equal(computeCardiacVisual(st, rca).isOccluded, false);
+  });
+}
+
+// 3. Full Hierarchical Cardiology Dictionary (Origin, Course, Branches, ECG — 3x)
 [
   ['Ramus interventricularis anterior', 'V1–V4', 'LAD'],
   ['Ramus circumflexus', 'I, aVL, V5–V6', 'LCX'],
   ['Arteria coronaria dextra', 'II, III, aVF', 'RCA']
 ].forEach(([lat, ecg, tag], idx) => {
-  runTest(`Koroner Sulama & EKG Sozlugu (${idx + 1}/3: ${tag})`, () => {
+  runTest(`Hiyerarsik Koroner Sozluk (${idx + 1}/3: ${tag})`, () => {
     const info = findCardiologyInfo(lat, '');
-    assert.ok(info && info.ecg.includes(ecg) && info.territory.length > 5);
+    assert.ok(info && info.ecg.includes(ecg) && info.origin && info.course && info.branches.length >= 1);
   });
 });
 
-// 3. Surface-Snapped Cardiac Pins ONLY on Isolate (3x)
+// 4. 3D Quiz Answer Verification (3x)
+for (let r = 1; r <= 3; r++) {
+  runTest(`3D Pratik Quiz Dogrulama (Tur ${r}/3)`, () => {
+    const st = makeHeartFixture();
+    const qLad = QUIZ_QUESTIONS.find(q => q.id === 'q_lad');
+    const lad = [...st.entities.values()].find(e => e.latin.includes('LAD'));
+    const cs = [...st.entities.values()].find(e => e.latin.includes('Sinus coronarius'));
+    assert.equal(checkQuizAnswer(qLad, lad), true);
+    assert.equal(checkQuizAnswer(qLad, cs), false);
+    assert.equal(GUIDED_TOURS.length, 6);
+  });
+}
+
+// 5. Anatomical Completeness Inventory (3x)
+for (let r = 1; r <= 3; r++) {
+  runTest(`Anatomik Envanter Sayaci (Tur ${r}/3)`, () => {
+    const st = makeHeartFixture();
+    const inv = getAnatomicalInventory(st);
+    assert.equal(inv.artery, 2);
+    assert.equal(inv.vein, 1);
+    assert.equal(inv.valve, 1);
+    assert.equal(inv.heart, 1);
+  });
+}
+
+// 6. Surface-Snapped Cardiac Pins ONLY on Isolate (3x)
 for (let r = 1; r <= 3; r++) {
   runTest(`Yuzeye Kilitli Kalp Pinleri (Tur ${r}/3)`, () => {
     const st = makeHeartFixture();
@@ -87,53 +129,50 @@ for (let r = 1; r <= 3; r++) {
   });
 }
 
-// 4. Coronary-First TA2 Search (3x)
+// 7. Coronary-First TA2 Search (3x)
 ['LAD', 'Sinus', 'Valva'].forEach((q, idx) => {
   runTest(`Koroner Oncelikli TA2 Arama (${idx + 1}/3: ${q})`, () => {
     const st = makeHeartFixture();
-    const res = searchCardiacAtlas(st, q);
-    assert.ok(res.length >= 1);
+    assert.ok(searchCardiacAtlas(st, q).length >= 1);
   });
 });
 
-// 5. GPU Module Clear / Dispose State (3x)
+// 8. GPU Module Clear / Dispose State (3x)
 for (let r = 1; r <= 3; r++) {
   runTest(`GPU Modul Temizleme (Tur ${r}/3)`, () => {
     const st = makeHeartFixture();
-    const cleared = clearAllEntities(st);
-    assert.equal(cleared, 5);
+    assert.equal(clearAllEntities(st), 5);
     assert.equal(st.entities.size, 0);
   });
 }
 
-// 6. All 4 Cardiology Presets
+// 9. All 4 Cardiology Presets
 Object.keys(COR_PRESETS).forEach((k, idx) => {
   runTest(`Kardiyoloji On Ayari (${idx + 1}/4: ${COR_PRESETS[k].label})`, () => {
     const st = makeHeartFixture();
-    const enabled = applyCorPreset(st, k);
-    assert.ok(enabled.length >= 2);
+    assert.ok(applyCorPreset(st, k).length >= 2);
   });
 });
 
-// 7. 3-Axis Clipping & Safe Camera Focus (3x)
-['axial', 'sagittal', 'coronal'].forEach((ax, idx) => {
-  runTest(`Kesit Duzlemi & Kamera (${idx + 1}/3: ${ax})`, () => {
-    assert.equal(computeClipPlaneConfig(true, ax, 0.25).constant, 0.25);
+// 10. Medical Cut Planes & Safe Camera Focus (3x)
+Object.values(MEDICAL_CUT_PRESETS).forEach((cfg, idx) => {
+  runTest(`Tibbi Kesit & Kamera (${idx + 1}/3: ${cfg.label})`, () => {
+    assert.equal(computeClipPlaneConfig(true, cfg.axis, cfg.value).constant, cfg.value);
     const pose = computeSafeFocusPose({ x: 0, y: 0, z: 0 }, { x: 0, y: 0, z: 0 }, { x: 0, y: 0, z: 0 }, 0.2);
     const d = Math.hypot(pose.position.x - pose.target.x, pose.position.y - pose.target.y, pose.position.z - pose.target.z);
     assert.ok(d >= 0.14 && d <= 2.2);
   });
 });
 
-// 8. Live Benchmark Report Formatter (3x)
+// 11. Live Benchmark Report Formatter (3x)
 for (let r = 1; r <= 3; r++) {
   runTest(`Canli Benchmark Raporu (Tur ${r}/3)`, () => {
     const txt = formatCorBenchmarkReport(
-      [{ name: 'Koroner Arter & Ven', status: 'PASS', detail: '14 aktif damar' }],
-      { avgFps: 60, minFps: 52, drawCalls: 42, triangles: 185000, geometries: 38 }
+      [{ name: 'Koroner Arter & Ven Envanteri', status: 'PASS', detail: '18 Arter, 6 Ven' }],
+      { avgFps: 59, minFps: 48, drawCalls: 42, triangles: 185000, geometries: 89 }
     );
-    assert.ok(txt.includes('COR 3D ATLAS') && txt.includes('Ort 60 FPS') && txt.includes('1 PASS'));
+    assert.ok(txt.includes('COR 3D v2') && txt.includes('Ort 59 FPS') && txt.includes('1 PASS'));
   });
 }
 
-console.log(`\nTUM COR 3D TESTLERI BASARILI: ${passed}/${passed} gecti.`);
+console.log(`\nTUM COR 3D v2 TESTLERI BASARILI: ${passed}/${passed} gecti.`);

@@ -3,12 +3,12 @@
  */
 
 export const COR_ATLAS_PALETTE = {
-  artery: 0xdc2626, // Koroner arterler: parlak arteriyel kırmızı
-  vein:   0x2563eb, // Kardiyak venler: venöz mavi
-  valve:  0x93c5fd, // Kapakçıklar: buz mavisi
-  vessel: 0xb91c1c, // Büyük damarlar
-  nerve:  0xeab308, // Kardiyak sinirler / iletim: sarı
-  heart:  0x9f2b2b  // Miyokard
+  artery: 0xdc2626,
+  vein:   0x2563eb,
+  valve:  0x93c5fd,
+  vessel: 0xb91c1c,
+  nerve:  0xeab308,
+  heart:  0x9f2b2b
 };
 
 export const COR_PRESETS = {
@@ -38,18 +38,29 @@ export const COR_PRESETS = {
   }
 };
 
+export const MEDICAL_CUT_PRESETS = {
+  four_chamber: { label: '4-Odacık (Coronalis)', axis: 'coronal', value: 0.02 },
+  psax:         { label: 'Kısa Eksen (PSAX)',    axis: 'axial',   value: -0.02 },
+  plax:         { label: 'Uzun Eksen (PLAX)',    axis: 'sagittal', value: 0.0 }
+};
+
 export function createCorState() {
   return {
     activeModuleId: null,
-    layers: {},        // layerId -> { visible, opacity }
+    layers: {},
     entities: new Map(),
     surfacePins: {},
     selectedId: null,
     isolateMode: false,
     ghostMyocardium: false,
-    colorMode: 'natural', // 'natural' | 'atlas'
+    colorMode: 'natural',
+    pinMode: 'coronaries', // 'selected' | 'coronaries'
+    conductionEnabled: false,
+    bloodFlowEnabled: false,
+    heartbeatEnabled: false,
+    activeOcclusionKeywords: null, // array of keywords when MI Simulator is active
     sliceEnabled: false,
-    sliceAxis: 'axial',
+    sliceAxis: 'coronal',
     sliceValue: 0
   };
 }
@@ -59,6 +70,7 @@ export function clearAllEntities(state) {
   state.entities.clear();
   state.selectedId = null;
   state.isolateMode = false;
+  state.activeOcclusionKeywords = null;
   return count;
 }
 
@@ -67,7 +79,7 @@ export function inferCardiacSubtype(layerId, latin = '', name = '') {
   if (layerId === 'cardiac_veins' || t.includes('vein') || t.includes('vena') || t.includes('sinus coronarius') || t.includes('great cardiac') || t.includes('middle cardiac') || t.includes('small cardiac')) {
     return 'vein';
   }
-  if (layerId === 'coronary_arteries' || t.includes('coronar') || t.includes('interventricular') || t.includes('circumflex') || t.includes('diagonal') || t.includes('marginal')) {
+  if (layerId === 'coronary_arteries' || t.includes('coronar') || t.includes('interventricular') || t.includes('circumflex') || t.includes('diagonal') || t.includes('marginal') || t.includes('nodal') || t.includes('conus')) {
     return 'artery';
   }
   if (layerId === 'valves_interior' || t.includes('valv') || t.includes('cusp') || t.includes('chordae') || t.includes('mitral') || t.includes('tricuspid')) {
@@ -115,6 +127,7 @@ export function applyCorPreset(state, presetKey) {
   state.colorMode = preset.colorMode;
   state.isolateMode = false;
   state.selectedId = null;
+  state.activeOcclusionKeywords = null;
 
   const enabled = [];
   for (const [lid, cfg] of Object.entries(state.layers)) {
@@ -129,21 +142,29 @@ export function applyCorPreset(state, presetKey) {
   return enabled;
 }
 
+export function isEntityOccluded(state, ent) {
+  if (!state.activeOcclusionKeywords || !state.activeOcclusionKeywords.length) return false;
+  const hay = `${ent.latin} ${ent.name}`.toLowerCase();
+  return state.activeOcclusionKeywords.some(kw => hay.includes(kw));
+}
+
 export function computeCardiacVisual(state, ent) {
   const layerCfg = state.layers[ent.layerId] || { visible: true, opacity: 1.0 };
   const isSelected = ent.id === state.selectedId;
+  const isOccluded = isEntityOccluded(state, ent);
   const visible = layerCfg.visible && !ent.hidden && (!state.isolateMode || isSelected);
 
   let opacity = layerCfg.opacity;
-  if (state.ghostMyocardium && (ent.layerId === 'chambers_myocardium' || ent.subtype === 'heart') && !isSelected) {
+  if (state.ghostMyocardium && (ent.layerId === 'chambers_myocardium' || ent.subtype === 'heart') && !isSelected && !isOccluded) {
     opacity = Math.min(opacity, 0.16);
   }
   if (ent.faded) opacity = Math.min(opacity, 0.22);
 
   const transparent = opacity < 0.99;
-  const colorHex = state.colorMode === 'atlas'
+  let colorHex = state.colorMode === 'atlas'
     ? (COR_ATLAS_PALETTE[ent.subtype] ?? COR_ATLAS_PALETTE.heart)
     : null;
+  if (isOccluded) colorHex = 0xf97316; // Bright clinical warning orange for occluded coronary branch
 
   return {
     visible,
@@ -151,6 +172,7 @@ export function computeCardiacVisual(state, ent) {
     transparent,
     depthWrite: !transparent,
     isSelected,
+    isOccluded,
     colorHex
   };
 }
@@ -169,6 +191,21 @@ export function toggleIsolate(state) {
 export function getActiveSurfacePins(state) {
   if (!state.isolateMode || !state.selectedId) return [];
   return state.surfacePins[state.selectedId] || [];
+}
+
+export function getAnatomicalInventory(state) {
+  const counts = { artery: 0, vein: 0, valve: 0, vessel: 0, heart: 0, nerve: 0, coronaryNames: [] };
+  for (const ent of state.entities.values()) {
+    if (counts[ent.subtype] !== undefined) counts[ent.subtype]++;
+    if (ent.subtype === 'artery' || ent.subtype === 'vein') counts.coronaryNames.push(ent.latin);
+  }
+  return counts;
+}
+
+export function checkQuizAnswer(question, ent) {
+  if (!question || !ent) return false;
+  const hay = `${ent.latin} ${ent.name}`.toLowerCase();
+  return question.matchKeywords.some(k => hay.includes(k));
 }
 
 export function searchCardiacAtlas(state, query, limit = 60) {

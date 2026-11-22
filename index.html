@@ -9,7 +9,7 @@
 <body>
   <div id="viewport"></div>
 
-  <!-- Tek, net, mesh-merkezli 3D pin -->
+  <!-- Tek mesh-merkezli secim pini -->
   <div id="singlePin" class="single-pin hidden">
     <span class="pin-dot"></span>
     <span id="singlePinText"></span>
@@ -21,9 +21,19 @@
     <button id="btnSearch" class="fab-pill">Ara</button>
   </header>
 
+  <!-- Rehberli Diseksiyon / 3D Quiz Aktif Ust Karti -->
+  <div id="activeBanner" class="active-banner hidden">
+    <div class="banner-head">
+      <strong id="bannerTitle">-</strong>
+      <button id="btnCloseBanner" class="close-x" style="width:26px;height:26px;font-size:12px;">✕</button>
+    </div>
+    <p id="bannerText"></p>
+    <div id="bannerActions" class="banner-actions"></div>
+  </div>
+
   <div id="toast" class="toast hidden"></div>
 
-  <!-- Secili Koroner / Kalp Yapisi Klinik Karti -->
+  <!-- Secili Yapi Icin Tam Hiyerarsik Kardiyoloji Karti -->
   <div id="selectionCard" class="selection-card hidden">
     <div class="sel-head">
       <div class="sel-titles">
@@ -33,6 +43,7 @@
       <button id="btnClearSel" class="close-x">✕</button>
     </div>
     <div id="selClinMeta" class="clin-meta hidden"></div>
+    <div id="selDetails" class="sel-details hidden"></div>
     <p id="selNote" class="sel-note hidden"></p>
     <div class="sel-actions">
       <button id="btnActFocus" class="act-btn">Odaklan</button>
@@ -42,12 +53,13 @@
     </div>
   </div>
 
-  <!-- 4 Sekmeli Sade Alt Pencere -->
+  <!-- 5 Sekmeli Sade Alt Pencere -->
   <section id="sheet" class="sheet hidden">
     <div class="sheet-header">
       <div class="sheet-tabs">
         <button data-tab="layers" class="stab active">Katmanlar</button>
         <button data-tab="view" class="stab">Görünüm</button>
+        <button data-tab="learn" class="stab">Öğren</button>
         <button data-tab="search" class="stab">Ara</button>
         <button data-tab="benchmark" class="stab">Test</button>
       </div>

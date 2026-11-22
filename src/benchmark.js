@@ -1,6 +1,7 @@
 /**
- * Cor 3D Live On-Device Test & 360° WebGL FPS Benchmark Suite
+ * Cor 3D v2 Live On-Device Anatomical Inventory & 360° WebGL FPS Benchmark Suite
  */
+import { getAnatomicalInventory } from './cor-core.js';
 
 export function formatCorBenchmarkReport(results, fpsMetrics) {
   const passCount = results.filter(r => r.status === 'PASS').length;
@@ -8,7 +9,7 @@ export function formatCorBenchmarkReport(results, fpsMetrics) {
   const failCount = results.filter(r => r.status === 'FAIL').length;
 
   const lines = [
-    '=== COR 3D ATLAS — CANLI TEST & BENCHMARK RAPORU ===',
+    '=== COR 3D v2 — ANATOMİ ENVANTERİ & BENCHMARK RAPORU ===',
     `Özet: ${passCount} PASS | ${warnCount} WARN | ${failCount} FAIL (Toplam ${results.length})`
   ];
   if (fpsMetrics) {
@@ -33,6 +34,8 @@ export async function runCorBenchmarkSuite(ctx) {
     clearSelection,
     getEntityBox,
     applyClip,
+    conductionOverlay,
+    bloodFlowOverlay,
     camera,
     controls,
     renderer,
@@ -55,23 +58,25 @@ export async function runCorBenchmarkSuite(ctx) {
     `${mods.length} modül (${manifest.totalModelsMB || 0} MB): ${modList}`
   );
 
-  // 2. Coronary Arteries & Cardiac Veins 3D Presence
-  const corEnts = [];
-  for (const ent of state.entities.values()) {
-    if (ent.subtype === 'artery' || ent.subtype === 'vein') {
-      const b = getEntityBox(ent);
-      if (!b.isEmpty()) corEnts.push(ent);
-    }
-  }
-  if (corEnts.length >= 3) {
-    const samples = corEnts.slice(0, 4).map(e => e.latin).join(', ');
-    push('Koroner Arter & Ven 3D Mesh', 'PASS', `${corEnts.length} aktif damar: ${samples}`);
-  } else {
-    push('Koroner Arter & Ven 3D Mesh', 'FAIL', `Aktif modülde sadece ${corEnts.length} koroner/ven mesh bulundu`);
-  }
+  // 2. Detailed Anatomical Completeness Audit (Active Module)
+  const inv = getAnatomicalInventory(state);
+  const corTotal = inv.artery + inv.vein;
+  push(
+    'Koroner Arter & Ven Envanteri',
+    corTotal >= 5 ? 'PASS' : (corTotal >= 2 ? 'WARN' : 'FAIL'),
+    `Aktif (${state.activeModuleId}): ${inv.artery} Arter, ${inv.vein} Ven, ${inv.heart} Odacık/Miyokard, ${inv.vessel} Büyük Damar, ${inv.valve} Kapak | Örnek: ${inv.coronaryNames.slice(0, 4).join(', ')}`
+  );
 
-  // 3. Pin & Focus Projection Accuracy
-  const probe = corEnts[0] || Array.from(state.entities.values())[0];
+  // 3. 3D Conduction System & Blood Flow Overlays
+  const physOk = !!(conductionOverlay && conductionOverlay.group.children.length >= 8 && bloodFlowOverlay && bloodFlowOverlay.group.children.length >= 10);
+  push(
+    '3D İletim Sistemi & Kan Akışı',
+    physOk ? 'PASS' : 'FAIL',
+    `İletim objeleri: ${conductionOverlay?.group.children.length || 0} (SA/AV/His/Purkinje) • Kan akışı objeleri: ${bloodFlowOverlay?.group.children.length || 0}`
+  );
+
+  // 4. Pin & Focus Projection Accuracy
+  const probe = Array.from(state.entities.values()).find(e => e.subtype === 'artery') || Array.from(state.entities.values())[0];
   if (probe) {
     selectEntity(probe, true);
     const box = getEntityBox(probe);
@@ -82,29 +87,29 @@ export async function runCorBenchmarkSuite(ctx) {
     const ok = Number.isFinite(px) && Number.isFinite(py) && px >= 0 && px <= viewport.clientWidth && py >= 0 && py <= viewport.clientHeight;
     push('Pin & Kamera Odaklama', ok ? 'PASS' : 'FAIL', `${probe.latin} -> ekran(${Math.round(px)}, ${Math.round(py)})`);
   } else {
-    push('Pin & Kamera Odaklama', 'FAIL', 'Seçilebilir 3D kalp yapısı yok');
+    push('Pin & Kamera Odaklama', 'FAIL', 'Seçilebilir 3D yapı yok');
   }
 
-  // 4. Ghost Myocardium + Atlas Color + Clipping Plane
+  // 5. MI Occlusion Highlight + Ghost Myocardium + Clipping
   const prevGhost = state.ghostMyocardium;
-  const prevCol = state.colorMode;
+  const prevOcc = state.activeOcclusionKeywords;
   const prevSlice = state.sliceEnabled;
   state.ghostMyocardium = true;
-  state.colorMode = 'atlas';
+  state.activeOcclusionKeywords = ['anterior interventricular', 'lad', 'left coronary'];
   state.sliceEnabled = true;
-  state.sliceAxis = 'axial';
+  state.sliceAxis = 'coronal';
   refreshAllVisuals();
   applyClip();
   const clipOk = renderer.localClippingEnabled === true;
   state.ghostMyocardium = prevGhost;
-  state.colorMode = prevCol;
+  state.activeOcclusionKeywords = prevOcc;
   state.sliceEnabled = prevSlice;
   refreshAllVisuals();
   applyClip();
   clearSelection();
-  push('Şeffaf Miyokard & Kesit', clipOk ? 'PASS' : 'FAIL', 'Cam miyokard, Atlas renk ve 3 eksen kesit doğrulandı');
+  push('MI Simülatörü & 4-Odacık Kesit', clipOk ? 'PASS' : 'FAIL', 'LAD tıkanıklık vurgusu, şeffaf miyokard ve Coronalis kesit doğrulandı');
 
-  // 5. GPU Module Switch & Dispose Test
+  // 6. GPU Module Switch & Dispose
   const origMod = state.activeModuleId;
   const otherMod = mods.find(m => m.id !== origMod);
   if (otherMod) {
@@ -115,16 +120,12 @@ export async function runCorBenchmarkSuite(ctx) {
     const gOther = renderer.info.memory.geometries;
     await switchModule(origMod);
     const gBack = renderer.info.memory.geometries;
-    push(
-      'Modül Geçişi & GPU Dispose',
-      gOther > 0 ? 'PASS' : 'WARN',
-      `${otherMod.id} (${ms}ms) • GPU Geometri: ${gBefore} -> ${gOther} -> ${gBack}`
-    );
+    push('Modül Geçişi & GPU Dispose', gOther > 0 ? 'PASS' : 'WARN', `${otherMod.id} (${ms}ms) • GPU Geometri: ${gBefore} -> ${gOther} -> ${gBack}`);
   } else {
-    push('Modül Geçişi & GPU Dispose', 'WARN', 'Tek modül mevcut, geçiş testi atlandı');
+    push('Modül Geçişi & GPU Dispose', 'WARN', 'Tek modül mevcut');
   }
 
-  // 6. Live 360° Orbit FPS Benchmark (~2.2s)
+  // 7. 360° Live Orbit FPS Benchmark (~2.2s)
   const startPos = camera.position.clone();
   const target = controls.target.clone();
   const offset = startPos.clone().sub(target);

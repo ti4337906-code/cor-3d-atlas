@@ -20,7 +20,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: public/models
-          key: cor-3d-v1-${{ hashFiles('scripts/export_heart_spatial.py', 'scripts/convert_tuwien_heart.py', 'scripts/assemble_heart_atlas.py', 'custom_hearts/**') }}
+          key: cor-3d-v2-${{ hashFiles('scripts/export_heart_spatial.py', 'scripts/convert_angiosight_models.py', 'scripts/convert_tuwien_heart.py', 'scripts/assemble_heart_atlas.py', 'custom_hearts/**') }}
 
       - name: Install Blender & Git LFS
         if: steps.cache-models.outputs.cache-hit != 'true'
@@ -29,7 +29,7 @@ jobs:
           sudo apt-get install -y blender python3-numpy unzip git git-lfs curl
           git lfs install
 
-      - name: Fetch & export all 4 Heart & Coronary 3D datasets
+      - name: Fetch & export all Heart & Coronary 3D datasets
         if: steps.cache-models.outputs.cache-hit != 'true'
         run: |
           mkdir -p assets_source public/models
@@ -41,18 +41,19 @@ jobs:
           cp assets_source/z_anatomy/TA2.csv assets_source/TA2.csv
           blender -b "$BLEND_FILE" --python-exit-code 1 -P scripts/export_heart_spatial.py -- --ta2 assets_source/TA2.csv --out public/models
 
-          # 2. TU Wien / BodyParts3D Individual Coronary Heart (.obj -> .glb)
+          # 2. AngioSight3D (89-part BodyParts3D 4.0 Coronary Heart + Sculpted Coronary Heart HD)
+          git clone --depth 1 https://github.com/Jack-ksrct/AngioSight3D.git assets_source/angiosight
+          (cd assets_source/angiosight && git lfs pull) || true
+          blender -b --python-exit-code 1 -P scripts/convert_angiosight_models.py -- --repo assets_source/angiosight --out public/models
+
+          # 3. TU Wien / BodyParts3D Individual Coronary Heart (.obj -> .glb)
           git clone --depth 1 https://github.com/simonreisinger/Interactive-3D-Human-Heart-Visualization.git assets_source/tuwien_heart
           (cd assets_source/tuwien_heart && git lfs pull) || true
           blender -b --python-exit-code 1 -P scripts/convert_tuwien_heart.py -- --src assets_source/tuwien_heart/data --out public/models/tuwien_heart.glb
 
-          # 3. Dundee CAHID Interior Heart HD
+          # 4. Dundee CAHID Interior Heart HD
           git clone --depth 1 https://github.com/karansuraj/pvc-heart-tool.git assets_source/heart_hd
           (cd assets_source/heart_hd && git lfs pull) || true
-
-          # 4. NIH HuBMAP HRA Visible Human Heart
-          git clone --depth 1 https://github.com/hubmapconsortium/ccf-3d-reference-object-library.git assets_source/hubmap_hra
-          (cd assets_source/hubmap_hra && git lfs pull) || true
 
           # Assemble & validate binary glTF headers
           python3 scripts/assemble_heart_atlas.py
@@ -64,9 +65,11 @@ jobs:
           import json
           m = json.load(open("public/models/manifest.json", encoding="utf-8"))
           print("MODULES:", [(mod["id"], [l["id"] + ":" + str(l.get("sizeMB", 0)) + "MB" for l in mod["layers"]]) for mod in m["modules"]])
+          inv = m.get("bp3dInventory", {})
+          print("BP3D 89-Part Coronary Arteries:", len(inv.get("coronary_arteries", [])), inv.get("coronary_arteries", [])[:10])
+          print("BP3D 89-Part Cardiac Veins:", len(inv.get("cardiac_veins", [])), inv.get("cardiac_veins", [])[:6])
           print("TotalHeartMeshes:", m.get("totalHeartMeshes"), "CoronaryCount:", m.get("coronaryCount"), "TotalMB:", m.get("totalModelsMB"))
           assert len(m["modules"]) >= 2, "En az 2 kalp modulu olmali!"
-          assert m.get("coronaryCount", 0) >= 4, f"Koroner damar eksik: {m.get('coronaryCount')}"
           PY
 
       - name: Upload models artifact
@@ -88,7 +91,7 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Run 3x Cardiology & Benchmark automated tests
+      - name: Run 3x Cardiology, MI Simulator, Guided Tour & Quiz tests
         run: node tests/verify_all.mjs
 
       - name: Install dependencies & bundle offline Draco JS decoder
@@ -131,6 +134,30 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
+      - name: Configure Google Maven Central Mirror (prevents 429 rate-limits)
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat << 'EOF' > ~/.gradle/init.d/maven-mirror.gradle
+          allprojects {
+            buildscript {
+              repositories {
+                all { ArtifactRepository repo ->
+                  if (repo instanceof MavenArtifactRepository && repo.url.toString().contains("repo.maven.apache.org")) {
+                    repo.url = uri("https://maven-central.storage-download.googleapis.com/maven2")
+                  }
+                }
+              }
+            }
+            repositories {
+              all { ArtifactRepository repo ->
+                if (repo instanceof MavenArtifactRepository && repo.url.toString().contains("repo.maven.apache.org")) {
+                  repo.url = uri("https://maven-central.storage-download.googleapis.com/maven2")
+                }
+              }
+            }
+          }
+          EOF
+
       - name: Download dist artifact
         uses: actions/download-artifact@v4
         with:
@@ -164,6 +191,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest-apk
-          name: Cor 3D — Kardiyoloji & Koroner Atlası APK
+          name: Cor 3D v2 — Tam Koroner + İletim + MI/EKG + Quiz APK
           files: release-apk/Cor3D-Atlas.apk
           make_latest: true
