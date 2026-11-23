@@ -217,35 +217,49 @@ for hd in hannah_dirs:
             break
 
 if hannah_src:
-    bpy.ops.wm.read_factory_settings(use_empty=True)
-    print(f"[AngioSight] Importing Sculpted Coronary Heart (HannahNewey): {hannah_src}")
-    bpy.ops.import_scene.gltf(filepath=hannah_src)
-    for o in bpy.data.objects:
-        if o.type == "MESH":
-            for poly in o.data.polygons:
-                poly.use_smooth = True
-            eng = re.sub(r"\.\d{3}$", "", o.name).replace("_", " ").strip()
-            ta2 = to_ta2(eng)
-            sub, _ = classify_part(eng + " " + ta2)
-            o["anat_system"] = "hannah_coronary_heart"
-            o["anat_subtype"] = sub
-            o["anat_latin"] = ta2
-            o["anat_name"] = eng
-            o["anat_region"] = "Cor (Sculpted)"
+    import shutil
     out_hannah = os.path.join(out_dir, "hannah_coronary_heart.glb")
-    bpy.ops.object.select_all(action="SELECT")
-    bpy.ops.export_scene.gltf(
-        filepath=out_hannah,
-        export_format="GLB",
-        use_selection=True,
-        export_apply=True,
-        export_extras=True,
-        export_yup=True,
-        export_normals=True,
-        export_materials="EXPORT",
-        export_draco_mesh_compression_enable=False
-    )
-    sz = round(os.path.getsize(out_hannah) / (1024 * 1024), 2)
-    print(f"[AngioSight] Exported hannah_coronary_heart.glb ({sz} MB)")
+    # If already a valid binary GLB, copy directly (faster & avoids Blender 5.0 glTF extension crashes)
+    is_bin_glb = False
+    if hannah_src.lower().endswith(".glb") and os.path.getsize(hannah_src) > 40000:
+        with open(hannah_src, "rb") as hf:
+            is_bin_glb = (hf.read(4) == b"glTF")
+    if is_bin_glb:
+        shutil.copy2(hannah_src, out_hannah)
+        sz = round(os.path.getsize(out_hannah) / (1024 * 1024), 2)
+        print(f"[AngioSight] Copied binary GLB directly -> hannah_coronary_heart.glb ({sz} MB)")
+    else:
+        try:
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            print(f"[AngioSight] Importing Sculpted Coronary Heart (HannahNewey): {hannah_src}")
+            bpy.ops.import_scene.gltf(filepath=hannah_src)
+            for o in bpy.data.objects:
+                if o.type == "MESH":
+                    for poly in o.data.polygons:
+                        poly.use_smooth = True
+                    eng = re.sub(r"\.\d{3}$", "", o.name).replace("_", " ").strip()
+                    ta2 = to_ta2(eng)
+                    sub, _ = classify_part(eng + " " + ta2)
+                    o["anat_system"] = "hannah_coronary_heart"
+                    o["anat_subtype"] = sub
+                    o["anat_latin"] = ta2
+                    o["anat_name"] = eng
+                    o["anat_region"] = "Cor (Sculpted)"
+            bpy.ops.object.select_all(action="SELECT")
+            bpy.ops.export_scene.gltf(
+                filepath=out_hannah,
+                export_format="GLB",
+                use_selection=True,
+                export_apply=True,
+                export_extras=True,
+                export_yup=True,
+                export_normals=True,
+                export_materials="EXPORT",
+                export_draco_mesh_compression_enable=False
+            )
+            sz = round(os.path.getsize(out_hannah) / (1024 * 1024), 2)
+            print(f"[AngioSight] Exported hannah_coronary_heart.glb ({sz} MB)")
+        except Exception as e:
+            print(f"[AngioSight Warn] HannahNewey glTF import skipped (Blender 5.0 incompat): {e}")
 else:
     print("[AngioSight] HannahNewey sculpted coronary heart folder not found.")
